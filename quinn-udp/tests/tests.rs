@@ -180,13 +180,28 @@ fn ecn_v4_mapped_v6() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", target_os = "android")),
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "freebsd"
+    )),
     ignore
 )]
 fn gso() {
+    // FreeBSD's USO patch (freebsd-USO) covers the IPv4 udp_send path
+    // only.  IPv6 (udp6_send) is deferred — bind v4 first so the test
+    // exercises the patched path.
+    #[cfg(target_os = "freebsd")]
+    let (send, recv) = (
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+    );
+    #[cfg(not(target_os = "freebsd"))]
     let send = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
         .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
         .unwrap();
+    #[cfg(not(target_os = "freebsd"))]
     let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
         .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
         .unwrap();
@@ -207,6 +222,130 @@ fn gso() {
             src_ip: None,
         },
     );
+}
+
+/// `send_batch` with a heterogeneous slice — varied destinations,
+/// payload sizes, and `segment_size` settings — must deliver every
+/// byte of every Transmit to its target receiver intact.  Exercises
+/// the `sendmmsg` fast path on Linux/Android/patched FreeBSD and the
+/// per-Transmit fallback elsewhere.
+#[test]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "freebsd"
+    )),
+    ignore
+)]
+fn send_batch_mixed_flows() {
+    // FreeBSD's USO patch covers the IPv4 udp_send path only — bind
+    // v4 to exercise the patched path.
+    #[cfg(target_os = "freebsd")]
+    let bind = |port: u16| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    #[cfg(not(target_os = "freebsd"))]
+    let bind = |port: u16| {
+        UdpSocket::bind((Ipv6Addr::LOCALHOST, port))
+            .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, port)))
+            .unwrap()
+    };
+
+    let send = bind(0);
+    let send_socket: Socket = send.into();
+    let send_state = UdpSocketState::new((&send_socket).into()).unwrap();
+    let max_segments = send_state.max_gso_segments();
+
+    const N_RECEIVERS: usize = 5;
+    let recvs: Vec<UdpSocket> = (0..N_RECEIVERS).map(|_| bind(0)).collect();
+    for r in &recvs {
+        r.set_nonblocking(false).unwrap();
+    }
+    let dsts: Vec<SocketAddr> = recvs.iter().map(|r| r.local_addr().unwrap()).collect();
+
+    // Build 12 transmits across the 5 receivers with varied sizes and
+    // segmentation policies.  Use a fingerprint payload so we can
+    // reconstruct which transmit each datagram came from on the
+    // receive side.
+    let plans: Vec<(usize, usize, Option<usize>)> = vec![
+        (0, 200, None),
+        (1, 1200, None),
+        (2, 1400, None),
+        (3, 200, None),
+        (4, 1200, None),
+        (0, 1400, None),
+        // Segmented transmits: contents = N * segment_size if GSO available.
+        (1, 256, if max_segments >= 4 { Some(64) } else { None }),
+        (2, 384, if max_segments >= 4 { Some(128) } else { None }),
+        (3, 1200, None),
+        (4, 800, None),
+        (0, 600, None),
+        (1, 400, None),
+    ];
+    let payloads: Vec<Vec<u8>> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, size, _))| (0..size).map(|b| ((i << 4) | (b & 0x0f)) as u8).collect())
+        .collect();
+    let transmits: Vec<Transmit<'_>> = plans
+        .iter()
+        .zip(payloads.iter())
+        .map(|(&(dst_idx, _, segment_size), buf)| Transmit {
+            destination: dsts[dst_idx],
+            ecn: None,
+            contents: buf,
+            segment_size,
+            src_ip: None,
+        })
+        .collect();
+
+    // Drive the batch to completion — send_batch may report partial
+    // progress when the underlying syscall accepts only some of the
+    // mmsghdrs.
+    let mut consumed = 0;
+    while consumed < transmits.len() {
+        let n = send_state
+            .send_batch((&send_socket).into(), &transmits[consumed..])
+            .unwrap();
+        assert!(n > 0, "send_batch made no progress");
+        consumed += n;
+    }
+    assert_eq!(consumed, transmits.len());
+
+    // Per-receiver verification: collect all expected bytes (split by
+    // segment_size where set) and recv until we've drained them.
+    for (recv_idx, recv) in recvs.iter().enumerate() {
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for (plan, payload) in plans.iter().zip(payloads.iter()) {
+            if plan.0 != recv_idx {
+                continue;
+            }
+            match plan.2 {
+                Some(seg) => {
+                    for chunk in payload.chunks(seg) {
+                        expected.push(chunk.to_vec());
+                    }
+                }
+                None => expected.push(payload.clone()),
+            }
+        }
+        let mut buf = [0u8; u16::MAX as usize];
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        while received.len() < expected.len() {
+            let (n, _) = recv.recv_from(&mut buf).unwrap();
+            received.push(buf[..n].to_vec());
+        }
+        // Order across distinct Transmits is preserved by sendmmsg /
+        // the per-Transmit loop, but we accept any permutation as a
+        // robustness allowance against IP-layer reordering.
+        received.sort();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort();
+        assert_eq!(
+            received, expected_sorted,
+            "receiver {recv_idx} content mismatch"
+        );
+    }
 }
 
 #[test]

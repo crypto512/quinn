@@ -19,6 +19,11 @@ tracing-log = ["tracing/log"]
 log = ["dep:log"]
 # Support private Apple APIs to send multiple packets in a single syscall.
 fast-apple-datapath = []
+# FreeBSD only: force-disable the kernel UDP_SEGMENT/UDP_GRO acceleration
+# paths even when the build host has the freebsd-USO patches.  Mirrors
+# `TUNRS_DISABLE_FREEBSD_USO=1` (env var).  Used for A/B benchmarks.
+# No-op on Linux/macOS/Windows.
+disable-freebsd-uso = []
 
 [dependencies]
 libc = "0.2.175"

@@ -111,7 +111,11 @@ impl UdpSocketState {
 
         let mut may_fragment = false;
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "android")),
+            not(any(
+                target_os = "linux",
+                target_os = "android",
+                all(target_os = "freebsd", uso_kernel)
+            )),
             expect(unused_mut)
         )]
         let mut gro_segments = 1;
@@ -160,6 +164,20 @@ impl UdpSocketState {
                     libc::IP_DONTFRAG,
                     OPTION_ON,
                 )?;
+            }
+        }
+        // freebsd-USO patch 0005 ships `UDP_GRO` (numeric 104, no libc
+        // symbol).  Enable it best-effort: accept on the patched kernel,
+        // tolerate `EOPNOTSUPP` on older builds.  When enabled, the
+        // kernel coalesces same-flow same-size back-to-back datagrams
+        // into one record carrying `cmsg(IPPROTO_UDP, UDP_GRO, int=segsz)`.
+        #[cfg(all(target_os = "freebsd", uso_kernel))]
+        {
+            const UDP_GRO: libc::c_int = 104;
+            if set_socket_option(&*io, libc::IPPROTO_UDP, UDP_GRO, OPTION_ON).is_ok() {
+                // Mirror the Linux UDP_GRO_CNT_MAX = 64 ceiling — see
+                // the long comment in the linux/android block above.
+                gro_segments = 64;
             }
         }
         #[cfg(any(bsd, apple, solarish))]
@@ -229,6 +247,51 @@ impl UdpSocketState {
     /// Sends a [`Transmit`] on the given socket without any additional error handling.
     pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
         send(self, socket.0, transmit)
+    }
+
+    /// Sends up to [`BATCH_SIZE`](crate::BATCH_SIZE) [`Transmit`]s in a single
+    /// `sendmmsg` syscall on platforms that support it (Linux, Android,
+    /// patched FreeBSD), falling back to a per-`Transmit` `sendmsg` loop
+    /// elsewhere or after a partial-batch error.
+    ///
+    /// Each [`Transmit`] in the slice may carry an independent destination,
+    /// segment size, ECN, and source address — the kernel sees them as
+    /// distinct datagrams (or USO-segmented chains) within one syscall.
+    /// This wins on heterogeneous batches that a single
+    /// `sendmsg`+`UDP_SEGMENT` cmsg cannot cover.
+    ///
+    /// Returns the number of [`Transmit`]s consumed. Callers should advance
+    /// by that many and call again with the remainder. Mirrors
+    /// [`UdpSocketState::send`]'s error policy: only [`io::ErrorKind::WouldBlock`]
+    /// is propagated; other I/O errors are logged and counted as sent.
+    pub fn send_batch(
+        &self,
+        socket: UdpSockRef<'_>,
+        transmits: &[Transmit<'_>],
+    ) -> io::Result<usize> {
+        if transmits.is_empty() {
+            return Ok(0);
+        }
+        // SockRef isn't Copy/Clone — reborrow the underlying Socket so we
+        // can build fresh SockRefs for both the sendmmsg attempt and the
+        // per-Transmit fallback.
+        let inner: &socket2::Socket = &socket.0;
+
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            all(target_os = "freebsd", uso_kernel)
+        ))]
+        if transmits.len() > 1 {
+            match send_via_sendmmsg(self, SockRef::from(inner), transmits) {
+                Ok(n) if n > 0 => return Ok(n),
+                Ok(_) => {} // sendmmsg returned 0 — fall through to the per-Transmit loop
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                Err(_) => {} // fall back to per-Transmit send (full EINVAL/EIO recovery there)
+            }
+        }
+
+        send_batch_fallback(self, SockRef::from(inner), transmits)
     }
 
     #[cfg(not(any(
@@ -541,6 +604,107 @@ fn send_single(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>)
     );
     retry_if_interrupted(|| unsafe { libc::sendmsg(io.as_raw_fd(), &hdr, 0) })?;
     Ok(())
+}
+
+/// Send using the batched `sendmmsg` syscall.
+///
+/// Hands one `mmsghdr` per `Transmit` to the kernel in a single syscall.
+/// Each `mmsghdr` may carry its own destination, ECN, source address,
+/// and `UDP_SEGMENT` cmsg, so heterogeneous batches (mixed dests, sizes,
+/// segmentation policy) cost one syscall instead of N.
+///
+/// Returns the number of [`Transmit`]s the kernel accepted. The caller
+/// is responsible for advancing by that count and retrying the
+/// remainder (Linux semantics — see `sendmmsg(2)`).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", uso_kernel)
+))]
+fn send_via_sendmmsg(
+    state: &UdpSocketState,
+    io: SockRef<'_>,
+    transmits: &[Transmit<'_>],
+) -> io::Result<usize> {
+    debug_assert!(!transmits.is_empty());
+
+    #[allow(unused_mut)] // only mutable on FreeBSD
+    let mut encode_src_ip = true;
+    #[cfg(target_os = "freebsd")]
+    {
+        let addr = io.local_addr()?;
+        let is_ipv4 = addr.family() == libc::AF_INET as libc::sa_family_t;
+        if is_ipv4 {
+            if let Some(socket) = addr.as_socket_ipv4() {
+                encode_src_ip = socket.ip() == &Ipv4Addr::UNSPECIFIED;
+            }
+        }
+    }
+
+    let cnt = transmits.len().min(BATCH_SIZE);
+    let einval = state.sendmsg_einval();
+
+    let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
+    let mut iovs = unsafe { mem::zeroed::<[libc::iovec; BATCH_SIZE]>() };
+    let mut ctrls = [cmsg::Aligned([0u8; CMSG_LEN]); BATCH_SIZE];
+    // SockAddr backing storage. Each prepare_msg call stashes a raw
+    // pointer into the corresponding slot's bytes inside hdrs[i].msg_hdr,
+    // so the array must outlive the syscall.
+    let mut dst_addrs: [Option<socket2::SockAddr>; BATCH_SIZE] =
+        std::array::from_fn(|_| None);
+    for i in 0..cnt {
+        dst_addrs[i] = Some(socket2::SockAddr::from(transmits[i].destination));
+    }
+    for i in 0..cnt {
+        let dst = dst_addrs[i]
+            .as_ref()
+            .expect("dst_addrs[i] populated above");
+        prepare_msg(
+            &transmits[i],
+            dst,
+            &mut hdrs[i].msg_hdr,
+            &mut iovs[i],
+            &mut ctrls[i],
+            encode_src_ip,
+            einval,
+        );
+    }
+
+    let n = retry_if_interrupted(|| unsafe {
+        libc::sendmmsg(io.as_raw_fd(), hdrs.as_mut_ptr(), cnt as _, 0) as isize
+    })?;
+    Ok(n as usize)
+}
+
+/// Per-`Transmit` send loop with the same error policy as
+/// [`UdpSocketState::send`]: only `WouldBlock` halts the queue; other
+/// errors are logged and counted as sent so the caller advances.
+fn send_batch_fallback(
+    state: &UdpSocketState,
+    io: SockRef<'_>,
+    transmits: &[Transmit<'_>],
+) -> io::Result<usize> {
+    // Reborrow the underlying Socket so we can produce a fresh SockRef
+    // per iteration — SockRef is not Copy.
+    let inner: &socket2::Socket = &io;
+    let mut sent = 0;
+    for transmit in transmits {
+        match send(state, SockRef::from(inner), transmit) {
+            Ok(()) => sent += 1,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if sent == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => sent += 1,
+            Err(e) => {
+                log_sendmsg_error(&state.last_send_error, e, transmit);
+                sent += 1;
+            }
+        }
+    }
+    Ok(sent)
 }
 
 /// Receive using the batched `recvmmsg` syscall.
@@ -973,6 +1137,13 @@ impl ControlMetadata {
             (libc::SOL_UDP, libc::UDP_GRO) => unsafe {
                 self.stride = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as usize;
             },
+            // FreeBSD: same wire shape (`int = segsz`), different
+            // level/type values — IPPROTO_UDP (==17) and UDP_GRO==104
+            // (no libc symbol; numeric value pinned by patch 0005).
+            #[cfg(all(target_os = "freebsd", uso_kernel))]
+            (libc::IPPROTO_UDP, 104) => unsafe {
+                self.stride = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as usize;
+            },
             _ => {}
         }
     }
@@ -1014,13 +1185,37 @@ pub(crate) const BATCH_SIZE: usize = 32;
 #[cfg(apple_slow)]
 pub(crate) const BATCH_SIZE: usize = 1;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", uso_kernel)
+))]
 mod gso {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::{ffi::CStr, mem, str::FromStr, sync::OnceLock};
+
+    /// `IPPROTO_UDP` setsockopt level for the `UDP_SEGMENT` option.  On
+    /// Linux this is `SOL_UDP` (== 17 == `IPPROTO_UDP`).  FreeBSD has
+    /// no `SOL_UDP` symbol; the kernel uses `IPPROTO_UDP` for UDP-level
+    /// options, which is the same numeric value.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SOL_UDP: libc::c_int = libc::SOL_UDP;
+    #[cfg(all(target_os = "freebsd", uso_kernel))]
+    const SOL_UDP: libc::c_int = libc::IPPROTO_UDP;
+
+    /// `UDP_SEGMENT` socket option / cmsg type.  Linux defines this in
+    /// the libc crate; the freebsd-USO kernel patch reuses the same
+    /// numeric value (103) for ABI compatibility with quinn-udp's
+    /// existing Linux code path.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const UDP_SEGMENT: libc::c_int = libc::UDP_SEGMENT;
+    #[cfg(all(target_os = "freebsd", uso_kernel))]
+    const UDP_SEGMENT: libc::c_int = 103;
 
     // Support for UDP GSO has been added to linux kernel in version 4.18
     // https://github.com/torvalds/linux/commit/cb586c63e3fc5b227c51fd8c4cb40b34d3750645
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const SUPPORTED_SINCE: KernelVersion = KernelVersion {
         version: 4,
         major_revision: 18,
@@ -1031,19 +1226,20 @@ mod gso {
     pub(crate) fn max_gso_segments(socket: &impl AsRawFd) -> usize {
         const GSO_SIZE: libc::c_int = 1500;
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if !SUPPORTED_BY_CURRENT_KERNEL.get_or_init(supported_by_current_kernel) {
             return 1;
         }
 
         // As defined in linux/udp.h
         // #define UDP_MAX_SEGMENTS        (1 << 6UL)
-        match set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, GSO_SIZE) {
+        match set_socket_option(socket, SOL_UDP, UDP_SEGMENT, GSO_SIZE) {
             Ok(()) => {
                 // Disable GSO again globally to ensure we can selectively enable it via cmsg.
                 // See:
                 // - https://github.com/quinn-rs/quinn/issues/2575
                 // - https://man7.org/linux/man-pages/man7/udp.7.html
-                let _ = set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, 0);
+                let _ = set_socket_option(socket, SOL_UDP, UDP_SEGMENT, 0);
 
                 64
             }
@@ -1061,12 +1257,14 @@ mod gso {
         encoder: &mut cmsg::Encoder<'_, libc::msghdr>,
         segment_size: u16,
     ) {
-        encoder.push(libc::SOL_UDP, libc::UDP_SEGMENT, segment_size);
+        encoder.push(SOL_UDP, UDP_SEGMENT, segment_size);
     }
 
     // Avoid calling `supported_by_current_kernel` for each socket by using `OnceLock`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     static SUPPORTED_BY_CURRENT_KERNEL: OnceLock<bool> = OnceLock::new();
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn supported_by_current_kernel() -> bool {
         let kernel_version_string = match kernel_version_string() {
             Ok(kernel_version_string) => kernel_version_string,
@@ -1091,6 +1289,7 @@ mod gso {
         true
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn kernel_version_string() -> io::Result<String> {
         let mut n = unsafe { mem::zeroed() };
         let r = unsafe { libc::uname(&mut n) };
@@ -1105,12 +1304,14 @@ mod gso {
     }
 
     // https://www.linfo.org/kernel_version_numbering.html
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[derive(Eq, PartialEq, Ord, PartialOrd, Debug)]
     struct KernelVersion {
         version: u8,
         major_revision: u8,
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl KernelVersion {
         fn from_str(release: &str) -> Option<Self> {
             let mut split = release
@@ -1129,7 +1330,7 @@ mod gso {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     mod test {
         use super::*;
 
@@ -1180,7 +1381,11 @@ mod gso {
 // [`send`]) and then passed to the OS as individual `iovec`s (up to `BATCH_SIZE`).
 // The initial value is 1 (no batching); callers can enable batching via
 // `UdpSocketState::set_apple_fast_path()` which updates `max_gso_segments`.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", uso_kernel)
+)))]
 mod gso {
     use super::*;
 
