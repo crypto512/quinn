@@ -180,7 +180,12 @@ fn ecn_v4_mapped_v6() {
 
 #[test]
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", target_os = "android")),
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "freebsd"
+    )),
     ignore
 )]
 fn gso() {

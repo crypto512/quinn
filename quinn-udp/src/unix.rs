@@ -18,6 +18,34 @@ use super::{
     EcnCodepoint, IO_ERROR_LOG_INTERVAL, RecvMeta, Transmit, UdpSockRef, cmsg, log_sendmsg_error,
 };
 
+/// `setsockopt`/cmsg constants for the Linux UDP_SEGMENT (USO) and
+/// UDP_GRO ABI. The freebsd-USO kernel patches expose the same ABI on
+/// FreeBSD; this module is the *single shim* that lets the original
+/// Linux call sites be reused unchanged. On Linux/Android the values
+/// come from libc; on patched FreeBSD the numeric values are extracted
+/// from `<netinet/udp.h>` at build time by `build.rs` (see
+/// `OUT_DIR/freebsd_uso.rs`) — never hardcoded in source.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", freebsd_uso)
+))]
+mod udp {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const SOL_UDP: libc::c_int = libc::SOL_UDP;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const UDP_SEGMENT: libc::c_int = libc::UDP_SEGMENT;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const UDP_GRO: libc::c_int = libc::UDP_GRO;
+
+    // FreeBSD libc lacks SOL_UDP; IPPROTO_UDP is the equivalent level.
+    // UDP_SEGMENT / UDP_GRO are injected from the build-time header probe.
+    #[cfg(all(target_os = "freebsd", freebsd_uso))]
+    pub(super) const SOL_UDP: libc::c_int = libc::IPPROTO_UDP;
+    #[cfg(all(target_os = "freebsd", freebsd_uso))]
+    include!(concat!(env!("OUT_DIR"), "/freebsd_uso.rs"));
+}
+
 // Adapted from https://github.com/apple-oss-distributions/xnu/blob/8d741a5de7ff4191bf97d57b9f54c2f6d4a15585/bsd/sys/socket_private.h
 #[cfg(apple_fast)]
 #[repr(C)]
@@ -111,7 +139,11 @@ impl UdpSocketState {
 
         let mut may_fragment = false;
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "android")),
+            not(any(
+                target_os = "linux",
+                target_os = "android",
+                all(target_os = "freebsd", freebsd_uso)
+            )),
             expect(unused_mut)
         )]
         let mut gro_segments = 1;
@@ -138,17 +170,6 @@ impl UdpSocketState {
                     libc::IPV6_PMTUDISC_PROBE,
                 )?;
             }
-
-            if set_socket_option(&*io, libc::SOL_UDP, libc::UDP_GRO, OPTION_ON).is_ok() {
-                // As defined in net/ipv4/udp_offload.c
-                // #define UDP_GRO_CNT_MAX 64
-                //
-                // NOTE: this MUST be set to UDP_GRO_CNT_MAX to ensure that the receive buffer size
-                // (get_max_udp_payload_size() * gro_segments()) is large enough to hold the largest GRO
-                // list the kernel might potentially produce. See
-                // https://github.com/quinn-rs/quinn/pull/1354.
-                gro_segments = 64
-            }
         }
         #[cfg(any(target_os = "freebsd", apple))]
         {
@@ -161,6 +182,21 @@ impl UdpSocketState {
                     OPTION_ON,
                 )?;
             }
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            all(target_os = "freebsd", freebsd_uso)
+        ))]
+        if set_socket_option(&*io, udp::SOL_UDP, udp::UDP_GRO, OPTION_ON).is_ok() {
+            // As defined in net/ipv4/udp_offload.c
+            // #define UDP_GRO_CNT_MAX 64
+            //
+            // NOTE: this MUST be set to UDP_GRO_CNT_MAX to ensure that the receive buffer size
+            // (get_max_udp_payload_size() * gro_segments()) is large enough to hold the largest GRO
+            // list the kernel might potentially produce. See
+            // https://github.com/quinn-rs/quinn/pull/1354.
+            gro_segments = 64;
         }
         #[cfg(any(bsd, apple, solarish))]
         // IP_RECVDSTADDR == IP_SENDSRCADDR on FreeBSD
@@ -969,8 +1005,12 @@ impl ControlMetadata {
                     self.interface_index = Some(pktinfo.ipi6_ifindex as u32);
                 }
             }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            (libc::SOL_UDP, libc::UDP_GRO) => unsafe {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                all(target_os = "freebsd", freebsd_uso)
+            ))]
+            (udp::SOL_UDP, udp::UDP_GRO) => unsafe {
                 self.stride = cmsg::decode::<libc::c_int, libc::cmsghdr>(cmsg) as usize;
             },
             _ => {}
@@ -1014,13 +1054,20 @@ pub(crate) const BATCH_SIZE: usize = 32;
 #[cfg(apple_slow)]
 pub(crate) const BATCH_SIZE: usize = 1;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", freebsd_uso)
+))]
 mod gso {
+    use super::udp::{SOL_UDP, UDP_SEGMENT};
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::{ffi::CStr, mem, str::FromStr, sync::OnceLock};
 
     // Support for UDP GSO has been added to linux kernel in version 4.18
     // https://github.com/torvalds/linux/commit/cb586c63e3fc5b227c51fd8c4cb40b34d3750645
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const SUPPORTED_SINCE: KernelVersion = KernelVersion {
         version: 4,
         major_revision: 18,
@@ -1031,19 +1078,20 @@ mod gso {
     pub(crate) fn max_gso_segments(socket: &impl AsRawFd) -> usize {
         const GSO_SIZE: libc::c_int = 1500;
 
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if !SUPPORTED_BY_CURRENT_KERNEL.get_or_init(supported_by_current_kernel) {
             return 1;
         }
 
         // As defined in linux/udp.h
         // #define UDP_MAX_SEGMENTS        (1 << 6UL)
-        match set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, GSO_SIZE) {
+        match set_socket_option(socket, SOL_UDP, UDP_SEGMENT, GSO_SIZE) {
             Ok(()) => {
                 // Disable GSO again globally to ensure we can selectively enable it via cmsg.
                 // See:
                 // - https://github.com/quinn-rs/quinn/issues/2575
                 // - https://man7.org/linux/man-pages/man7/udp.7.html
-                let _ = set_socket_option(socket, libc::SOL_UDP, libc::UDP_SEGMENT, 0);
+                let _ = set_socket_option(socket, SOL_UDP, UDP_SEGMENT, 0);
 
                 64
             }
@@ -1061,12 +1109,14 @@ mod gso {
         encoder: &mut cmsg::Encoder<'_, libc::msghdr>,
         segment_size: u16,
     ) {
-        encoder.push(libc::SOL_UDP, libc::UDP_SEGMENT, segment_size);
+        encoder.push(SOL_UDP, UDP_SEGMENT, segment_size);
     }
 
     // Avoid calling `supported_by_current_kernel` for each socket by using `OnceLock`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     static SUPPORTED_BY_CURRENT_KERNEL: OnceLock<bool> = OnceLock::new();
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn supported_by_current_kernel() -> bool {
         let kernel_version_string = match kernel_version_string() {
             Ok(kernel_version_string) => kernel_version_string,
@@ -1091,6 +1141,7 @@ mod gso {
         true
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn kernel_version_string() -> io::Result<String> {
         let mut n = unsafe { mem::zeroed() };
         let r = unsafe { libc::uname(&mut n) };
@@ -1105,12 +1156,14 @@ mod gso {
     }
 
     // https://www.linfo.org/kernel_version_numbering.html
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[derive(Eq, PartialEq, Ord, PartialOrd, Debug)]
     struct KernelVersion {
         version: u8,
         major_revision: u8,
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     impl KernelVersion {
         fn from_str(release: &str) -> Option<Self> {
             let mut split = release
@@ -1129,7 +1182,7 @@ mod gso {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     mod test {
         use super::*;
 
@@ -1180,7 +1233,11 @@ mod gso {
 // [`send`]) and then passed to the OS as individual `iovec`s (up to `BATCH_SIZE`).
 // The initial value is 1 (no batching); callers can enable batching via
 // `UdpSocketState::set_apple_fast_path()` which updates `max_gso_segments`.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "freebsd", freebsd_uso)
+)))]
 mod gso {
     use super::*;
 
